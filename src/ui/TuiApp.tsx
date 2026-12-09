@@ -1,7 +1,7 @@
 import React, { useState, useRef, useMemo } from 'react';
 import { Box, Text, useApp, useInput, usePaste, useStdin, useStdout, type DOMElement } from 'ink';
 import { getAppVersion, isAuthConfigured, saveSettings, type GlitchSettings } from '../config/settings.js';
-import { LOCAL_GOOGLE_MODELS, getModelContextWindow, groupModelsByFamilyPages, listVertexGoogleModels, type ModelDefinition } from '../config/models.js';
+import { LOCAL_GOOGLE_MODELS, getModelDefinition, getModelContextWindow, groupModelsByFamilyPages, listVertexGoogleModels, type ModelDefinition } from '../config/models.js';
 import { matchSlashCommands } from '../commands/slashRegistry.js';
 import { computeChatCostSummary, computeContextUsageBreakdown, type CostRequestRecord } from './statusBar.js';
 import { BRACKETED_PASTE_START, BracketedPasteParser, normalizePastedText, readWindowsClipboard, snapshotPastedImageMap } from '../core/clipboard.js';
@@ -25,6 +25,8 @@ import { StatusBarBottom, StatusBarTop } from './StatusBarView.js';
 import { executeTuiInputCommand, handleActiveDialogInput, handleMainEditorKeyInput } from './tuiInputHandlers.js';
 import { computeEffectiveScrollTop, computeScrollbarThumb, dispatchSgrMouseEvents, formatScrollToBottomLabel, readTerminalSize, scrollChatStateBy, shouldShowHeaderForRows, shouldShowScrollToBottomButton, type ChatScrollState, type SgrMouseEvent } from './tuiScrollMouse.js';
 import { useTerminalEffects } from './useTerminalEffects.js';
+import { askDotOnSlack } from '../commands/dot-slack.js';
+import { isOfficialOpenAiUrl, parseTuiSessionCommand, SWITCH_MENU } from '../commands/session-mode.js';
 import { createTurnPromptActions } from './useTurnPromptRunner.js';
 export * from './tuiScrollMouse.js';
 export interface TuiAppProps {
@@ -32,12 +34,14 @@ export interface TuiAppProps {
   version?: string;
   launchedWithDaaFlag?: boolean;
   initialPrompt?: string;
+  initialDotMode?: boolean;
 }
 export const TuiApp: React.FC<TuiAppProps> = ({
   initialSettings,
   version = getAppVersion(),
   launchedWithDaaFlag = false,
   initialPrompt,
+  initialDotMode = false,
 }) => {
   const { exit } = useApp();
   const { stdout } = useStdout();
@@ -66,6 +70,14 @@ export const TuiApp: React.FC<TuiAppProps> = ({
     setActiveSkillNames(Array.from(nextMap.keys()));
   };
   const [settings, setSettings] = useState<GlitchSettings>(initialSettings);
+  const [dotMode, setDotMode] = useState(initialDotMode);
+  const [dotLines, setDotLines] = useState<string[]>([]);
+  const [dotBusy, setDotBusy] = useState(false);
+  const dotRequestRef = useRef<AbortController | null>(null);
+  const pushDotLine = (line: string) => setDotLines(prev => [...prev.slice(-16), line]);
+
+  const providerSessionsRef = useRef<Partial<Record<"vertex" | "custom", string>>>({});
+  const configuredModelsRef = useRef<Partial<Record<"vertex" | "custom", Pick<GlitchSettings, "model" | "effort">>>>({});
   const [availableModels, setAvailableModels] = useState(sessionRef.current.availableModels);
   const [daaSplashSeconds, setDaaSplashSeconds] = useState<number>(
     launchedWithDaaFlag && !initialSettings.hideDaaWarning ? 3 : 0,
@@ -240,15 +252,18 @@ export const TuiApp: React.FC<TuiAppProps> = ({
   };
   const syncQueueState = () => setQueuedPrompts([...queueRef.current]);
   const refreshModels = async (cfg: GlitchSettings) => {
-    if (cfg.provider === 'vertex' && cfg.vertex) {
-      try {
-        const list = await listVertexGoogleModels(createVertexGenAI(cfg.vertex));
-        sessionRef.current.availableModels = list;
-        setAvailableModels([...list]);
-      } catch {
-        sessionRef.current.availableModels = [...LOCAL_GOOGLE_MODELS];
-        setAvailableModels([...LOCAL_GOOGLE_MODELS]);
+    if (cfg.provider === 'custom') {
+      const models = [getModelDefinition(cfg.model, 'custom', undefined, cfg.custom)];
+      sessionRef.current.availableModels = models;
+      setAvailableModels(models);
+    } else {
+      let models = [...LOCAL_GOOGLE_MODELS];
+      if (cfg.provider === 'vertex' && cfg.vertex) {
+        try { models = await listVertexGoogleModels(createVertexGenAI(cfg.vertex)); } catch { /* keep local catalog */ }
       }
+      if (sessionRef.current.settings.provider !== cfg.provider) return;
+      sessionRef.current.availableModels = models;
+      setAvailableModels([...models]);
     }
   };
   const handlePastedTextBlock = (rawText: string) => {
@@ -420,6 +435,63 @@ export const TuiApp: React.FC<TuiAppProps> = ({
     setMessages([...found.messages, ...(noticeText ? [{ id: `${Date.now()}-resumed`, role: 'system' as const, text: noticeText }] : [])]);
   };
   const executeInputCommand = (raw: string) => {
+    const cmd = raw.trim();
+    const target = parseTuiSessionCommand(cmd);
+    if (target) {
+      if (dotRequestRef.current || isStreaming || sessionRef.current.isRequestActive || queueRef.current.length) {
+        if (dotMode) pushDotLine('Espera la respuesta del Dot o pulsa Esc para dejar de esperar.');
+        else addSystemMessage('Termina el turno y la cola antes de cambiar de sesión.');
+        return;
+      }
+      if (target === 'list') {
+        const info = SWITCH_MENU;
+        if (dotMode) pushDotLine(info); else addSystemMessage(info);
+        return;
+      }
+      if (target === 'dot') { setDotMode(true); inputUndoManagerRef.current.clear(); return; }
+      const provider = target === 'gemini' ? 'vertex' : 'custom';
+      const cur = sessionRef.current.settings;
+      if (target === 'chatgpt' && !isOfficialOpenAiUrl(cur.custom?.baseUrl)) {
+        const msg = 'ChatGPT en GlitchCLI requiere configurar OpenAI API en /auth: API personalizada → https://api.openai.com. No usa tu sesión de chatgpt.com.';
+        if (dotMode) pushDotLine(msg); else addSystemMessage(msg);
+        return;
+      }
+      if (cur.provider !== provider) {
+        if (cur.provider === 'vertex' || cur.provider === 'custom') {
+          configuredModelsRef.current[cur.provider] = { model: cur.model, effort: cur.effort };
+          providerSessionsRef.current[cur.provider] = sessionId;
+        }
+        persistCurrentSession(messagesRef.current, sessionId, true);
+        const existing = providerSessionsRef.current[provider];
+        if (existing && activeChatsMapRef.current.has(existing)) switchActiveChat(existing);
+        else resetNewSessionUi(createSessionId());
+        const profile = configuredModelsRef.current[provider];
+        const next = { ...cur, provider, ...profile } as GlitchSettings;
+        syncSettings(next);
+        if (!isAuthConfigured(next)) addSystemMessage('Conexión sin configurar. Usa /auth para autorizarla.');
+        void refreshModels(next);
+      }
+      setDotMode(false);
+      inputUndoManagerRef.current.clear();
+      return;
+    }
+    if (dotMode) {
+      if (!cmd) return;
+      if (cmd === '/exit' || cmd === '/salir') { persistCurrentSession(messagesRef.current, sessionId, true); exit(); return; }
+      if (cmd === '/nuevo' || cmd === '/new') { if (!dotRequestRef.current) setDotLines([]); return; }
+      if (cmd.startsWith('/')) { pushDotLine('En Dot: /switch, /nuevo o /salir. Los comandos locales no se envían a Slack.'); return; }
+      if (dotRequestRef.current) { pushDotLine('Ya hay una consulta en curso.'); return; }
+      const ctrl = new AbortController();
+      dotRequestRef.current = ctrl;
+      setDotBusy(true);
+      pushDotLine('Tú: ' + cmd);
+      void askDotOnSlack(cmd, { signal: ctrl.signal, onSent: () => pushDotLine('Enviado al canal privado. Esperando al Dot…') })
+        .then(answer => { if (!ctrl.signal.aborted) pushDotLine('Dot: ' + answer); })
+        .catch(err => { if (!ctrl.signal.aborted) pushDotLine('No se completó: ' + (err instanceof Error ? err.message : String(err))); })
+        .finally(() => { if (dotRequestRef.current === ctrl) { dotRequestRef.current = null; setDotBusy(false); } });
+      return;
+    }
+
     executeTuiInputCommand(raw, {
       session: sessionRef.current, settings, messages, sessionId,
       availableModels, modelPages, installedSkills,
@@ -437,7 +509,7 @@ export const TuiApp: React.FC<TuiAppProps> = ({
     stdout: stdout as NodeJS.WriteStream, stdin: stdin as NodeJS.ReadStream,
     initialSettings, daaSplashSeconds, isStreaming, ctrlCPending, selectionMode,
     streamStartTimeRef, inputUndoManagerRef, inputStateRef, setDaaSplashSeconds,
-    addSystemMessage, setStreamingElapsedMs, setCtrlCPending, refreshModels,
+    addSystemMessage, setStreamingElapsedMs, setCtrlCPending, refreshModels: initialDotMode ? async () => {} : refreshModels,
     applyInputState, setTermSize, scrollChatBy, handleClipboardPaste,
     onSgrMouseEvents: handleSgrMouseEvents, initialPrompt, onInitialPrompt: executeInputCommand,
   });
@@ -452,6 +524,7 @@ export const TuiApp: React.FC<TuiAppProps> = ({
       if (ctrlCPending) { persistCurrentSession(messages); exit(); } else setCtrlCPending(true);
       return;
     }
+    if (dotMode && key.escape && dotRequestRef.current) { dotRequestRef.current.abort(); pushDotLine("Dejé de esperar; el mensaje puede seguir en Slack."); return; }
     const lowerInput = input.toLowerCase();
     const isRedo = (key.ctrl && lowerInput === 'y') || input === '\x19' || (key.ctrl && key.shift && lowerInput === 'z');
     const isUndo = !isRedo && ((key.ctrl && lowerInput === 'z') || input === '\x1a');
@@ -587,6 +660,20 @@ export const TuiApp: React.FC<TuiAppProps> = ({
       lastTurnDurationText={lastTurnDurationText}
     />
   );
+  if (dotMode) return (
+    <Box flexDirection="column" width={columns} height={rows} paddingX={1} overflow="hidden">
+      <Text bold color="cyan">Sesión: ChatGPT DOT (Slack privado)</Text>
+      <Text dimColor>{SWITCH_MENU}</Text>
+      <Box flexDirection="column" flexGrow={1} flexShrink={1} overflow="hidden" justifyContent="flex-end">
+        {dotLines.slice(-Math.max(2, rows - 8)).map((line, i) => <Text key={i}>{line}</Text>)}
+      </Box>
+      {dotBusy && <Text color="yellow">Esperando respuesta · Esc deja de esperar, no retira el mensaje</Text>}
+      <InputBoxView inputText={inputText} inputCursor={inputCursor} columns={columns} maxInputBoxLines={maxInputBoxLines}
+        userTurnCounter={dotLines.filter(line => line.startsWith('Tú: ')).length} editingQueueIdx={null} draggingQueueIdx={null}
+        confirmDeleteQueueIdx={null} ctrlCPending={ctrlCPending} queuedPrompts={[]} matchingSlash={[]} suggestionIdx={0} />
+    </Box>
+  );
+
   return (
     <Box flexDirection="column" width={columns} height={rows} paddingX={1} overflow="hidden">
       {showHeader && <Box flexDirection="column" flexShrink={0}><HeaderBanner settings={settings} version={version} /></Box>}

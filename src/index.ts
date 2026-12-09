@@ -11,12 +11,19 @@ import {
   parseModelFlag,
 } from './config/settings.js';
 import { printHelpMenu } from './commands/slashRegistry.js';
+import { DOT_HELP, runDotCommand } from './commands/dot.js';
 import { spawnGlitchTerminalWindow } from './core/tools.js';
 import { TuiApp } from './ui/TuiApp.js';
 
 export async function main(
   argv: string[] = process.argv.slice(2),
 ): Promise<void> {
+  if (argv[0] === "dot") {
+    await runDotCommand(argv.slice(1));
+    return;
+  }
+
+  const initialDotMode = argv.includes('--dot');
   const version = getAppVersion();
 
   if (argv.includes('--version') || argv.includes('-v')) {
@@ -26,6 +33,8 @@ export async function main(
 
   if (argv.includes('--help') || argv.includes('-h')) {
     printHelpMenu(console.log, version);
+    console.log(DOT_HELP);
+    console.log('glitch --dot: inicia directo en Dot. /switch: alterna ChatGPT, ChatGPT DOT y Gemini.');
     return;
   }
 
@@ -39,7 +48,7 @@ export async function main(
   const launchedWithDaaFlag = hasAlwaysAllowFlag(argv);
   const cliModel = parseModelFlag(argv);
 
-  if (initialPrompt && !inSpawnedWindow && !process.env['VITEST']) {
+  if (initialPrompt && !initialDotMode && !inSpawnedWindow && !process.env['VITEST']) {
     const res = spawnGlitchTerminalWindow({
       message: initialPrompt,
       cwd: process.cwd(),
@@ -61,7 +70,7 @@ export async function main(
       initialSettings,
       version,
       launchedWithDaaFlag,
-      initialPrompt,
+      initialPrompt, initialDotMode,
     }),
     {
       exitOnCtrlC: false,

@@ -9,6 +9,7 @@ export interface SlashCommandEntry {
 }
 
 export const SLASH_COMMANDS: readonly SlashCommandEntry[] = [
+  { cmd: '/switch', displayCmd: '/switch', aliases: ['switch', 'session', 'sesion'], desc: 'ChatGPT, ChatGPT DOT o Gemini' },
   {
     cmd: '/new',
     displayCmd: '/nuevo',
