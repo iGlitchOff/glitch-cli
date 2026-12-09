@@ -7,6 +7,8 @@ import {
   formatQueueItemDisplayLine,
 } from '../core/lineEditor.js';
 
+export const MAX_SLASH_ROWS = 5;
+
 export interface VisualInputLine {
   text: string;
   start: number;
@@ -86,6 +88,7 @@ function renderSegmentWithClipboardBold(segment: string): React.ReactNode {
 }
 
 export interface InputBoxViewProps {
+  placeholder?: string;
   inputText: string;
   inputCursor: number;
   columns: number;
@@ -102,6 +105,7 @@ export interface InputBoxViewProps {
 
 export const InputBoxView: React.FC<InputBoxViewProps> = ({
   inputText,
+  placeholder = DEFAULT_INPUT_PLACEHOLDER_ES,
   inputCursor,
   columns,
   maxInputBoxLines,
@@ -117,7 +121,7 @@ export const InputBoxView: React.FC<InputBoxViewProps> = ({
     editingQueueIdx !== null ? `[Cola #${editingQueueIdx + 1}] > ` : '> ';
   const indentPrefixStr = ' '.repeat(promptPrefixStr.length);
   const fittedPlaceholder = formatInputPlaceholder(
-    DEFAULT_INPUT_PLACEHOLDER_ES,
+    placeholder,
     columns,
     promptPrefixStr.length,
   );
@@ -139,7 +143,9 @@ export const InputBoxView: React.FC<InputBoxViewProps> = ({
     }
   }
 
-  const effectiveMaxLines = Math.max(2, Math.min(6, maxInputBoxLines));
+  const effectiveMaxLines = Math.max(1, Math.min(6, maxInputBoxLines));
+  const selected = Math.max(0, Math.min(suggestionIdx, matchingSlash.length - 1));
+  const slashStart = Math.max(0, Math.min(selected - 2, matchingSlash.length - MAX_SLASH_ROWS));
   const scrollStart =
     visualLines.length <= effectiveMaxLines
       ? 0
@@ -206,13 +212,13 @@ export const InputBoxView: React.FC<InputBoxViewProps> = ({
 
       {matchingSlash.length > 0 && (
         <Box flexDirection="column" paddingX={1} marginBottom={1}>
-          {matchingSlash.map((item, idx) => (
+          {matchingSlash.slice(slashStart, slashStart + MAX_SLASH_ROWS).map((item, idx) => (
             <Box key={item.cmd} flexDirection="row">
-              <Text color={idx === suggestionIdx ? 'cyan' : 'white'} bold>
-                {idx === suggestionIdx ? '> ' : '  '}
+              <Text color={idx + slashStart === selected ? 'cyan' : 'white'} bold>
+                {idx + slashStart === selected ? '> ' : '  '}
                 {item.displayCmd.padEnd(14, ' ')}
               </Text>
-              <Text color="gray" dimColor>
+              <Text color="gray" dimColor wrap="truncate-end">
                 {item.desc}
               </Text>
             </Box>

@@ -2,7 +2,11 @@ import React, { useState, useRef, useMemo } from 'react';
 import { Box, Text, useApp, useInput, usePaste, useStdin, useStdout, type DOMElement } from 'ink';
 import { getAppVersion, isAuthConfigured, saveSettings, type GlitchSettings } from '../config/settings.js';
 import { LOCAL_GOOGLE_MODELS, getModelDefinition, getModelContextWindow, groupModelsByFamilyPages, listVertexGoogleModels, type ModelDefinition } from '../config/models.js';
-import { matchSlashCommands } from '../commands/slashRegistry.js';
+import { resolveSlashCommandAlias } from '../commands/slashRegistry.js';
+import { DotView, getDotViewWindow } from './DotView.js';
+import { moveChoice } from './dotViewModel.js';
+import { currentSessionChoice, ProviderStrip, SESSION_CHOICES, SessionPicker } from './SessionSwitcherView.js';
+import { matchTuiCommands } from './tuiCommands.js';
 import { computeChatCostSummary, computeContextUsageBreakdown, type CostRequestRecord } from './statusBar.js';
 import { BRACKETED_PASTE_START, BracketedPasteParser, normalizePastedText, readWindowsClipboard, snapshotPastedImageMap } from '../core/clipboard.js';
 import { createCompactionTracker, type CompactionTracker } from '../core/compaction.js';
@@ -18,15 +22,15 @@ import { AgentsPanelView, type ActiveTerminalChatEntry } from './AgentsPanelView
 import { ChatHistoryView, type NumberedUiMessage } from './ChatHistoryView.js';
 import { DaaSplashView, DialogsView, type ActiveDialog, type PendingAskUserPrompt } from './DialogsView.js';
 import { HeaderBanner } from './HeaderBanner.js';
-import { InputBoxView } from './InputBoxView.js';
+import { InputBoxView, MAX_SLASH_ROWS } from './InputBoxView.js';
 import { UsageStatsCard } from './InspectorDialogsView.js';
 import { buildLineLinkMap } from './markdownTokens.js';
 import { StatusBarBottom, StatusBarTop } from './StatusBarView.js';
 import { executeTuiInputCommand, handleActiveDialogInput, handleMainEditorKeyInput } from './tuiInputHandlers.js';
 import { computeEffectiveScrollTop, computeScrollbarThumb, dispatchSgrMouseEvents, formatScrollToBottomLabel, readTerminalSize, scrollChatStateBy, shouldShowHeaderForRows, shouldShowScrollToBottomButton, type ChatScrollState, type SgrMouseEvent } from './tuiScrollMouse.js';
 import { useTerminalEffects } from './useTerminalEffects.js';
-import { askDotOnSlack } from '../commands/dot-slack.js';
-import { isOfficialOpenAiUrl, parseTuiSessionCommand, SWITCH_MENU } from '../commands/session-mode.js';
+import { useDotConversation } from './useDotConversation.js';
+import { isOfficialOpenAiUrl, parseTuiSessionCommand } from '../commands/session-mode.js';
 import { createTurnPromptActions } from './useTurnPromptRunner.js';
 export * from './tuiScrollMouse.js';
 export interface TuiAppProps {
@@ -71,10 +75,8 @@ export const TuiApp: React.FC<TuiAppProps> = ({
   };
   const [settings, setSettings] = useState<GlitchSettings>(initialSettings);
   const [dotMode, setDotMode] = useState(initialDotMode);
-  const [dotLines, setDotLines] = useState<string[]>([]);
-  const [dotBusy, setDotBusy] = useState(false);
-  const dotRequestRef = useRef<AbortController | null>(null);
-  const pushDotLine = (line: string) => setDotLines(prev => [...prev.slice(-16), line]);
+  const dot = useDotConversation();
+  const [sessionPickerIndex, setSessionPickerIndex] = useState<number | null>(null);
 
   const providerSessionsRef = useRef<Partial<Record<"vertex" | "custom", string>>>({});
   const configuredModelsRef = useRef<Partial<Record<"vertex" | "custom", Pick<GlitchSettings, "model" | "effort">>>>({});
@@ -324,9 +326,15 @@ export const TuiApp: React.FC<TuiAppProps> = ({
     setActiveDialog('agents_chats');
   };
   const handleSgrMouseEvents = (events: SgrMouseEvent[]) => {
+    if (sessionPickerIndex !== null) return;
+    if (dotMode) {
+      const delta = events.reduce((sum, e) => sum - e.wheelDeltaLines, 0);
+      if (delta) scrollDotBy(delta);
+      return;
+    }
     const curMaxInputLines = Math.max(1, Math.min(10, Math.floor(rows * 0.35)));
     const curVisibleInputLines = Math.min(Math.max(1, inputStateRef.current.text.split('\n').length), curMaxInputLines);
-    const curMatchingSlashCount = activeDialog === 'none' && confirmDeleteQueueIdx === null ? matchSlashCommands(inputStateRef.current.text).length : 0;
+    const curMatchingSlashCount = activeDialog === 'none' && confirmDeleteQueueIdx === null ? Math.min(MAX_SLASH_ROWS, matchTuiCommands(inputStateRef.current.text, dotMode).length) : 0;
     dispatchSgrMouseEvents({
       events, columns, rows, lineLinkMap, messages: messagesRef.current,
       isAtBottom: scrollStateRef.current.isAtBottom,
@@ -378,7 +386,7 @@ export const TuiApp: React.FC<TuiAppProps> = ({
     });
   };
   usePaste((pastedText) => handlePastedTextBlock(pastedText));
-  const matchingSlash = activeDialog === 'none' && confirmDeleteQueueIdx === null ? matchSlashCommands(inputText) : [];
+  const matchingSlash = activeDialog === 'none' && confirmDeleteQueueIdx === null ? matchTuiCommands(inputText, dotMode) : [];
   const { startOrEnqueuePrompt, cancelCurrentTurnAndQueue, injectBtwNote, submitSubagentCorrection } = createTurnPromptActions({
     sessionRef, streamStartTimeRef, abortControllerRef, messagesRef,
     activeSkillContentsRef, compactionTrackerRef, askUserUndoManagerRef, queueRef,
@@ -434,18 +442,22 @@ export const TuiApp: React.FC<TuiAppProps> = ({
     setLastApiPromptTokens(sessionRef.current.lastApiPromptTokenCount);
     setMessages([...found.messages, ...(noticeText ? [{ id: `${Date.now()}-resumed`, role: 'system' as const, text: noticeText }] : [])]);
   };
+  const scrollDotBy = (delta: number) => {
+    const inputRows = Math.min(6, Math.max(1, inputText.split('\n').length)) + Math.min(MAX_SLASH_ROWS, matchingSlash.length);
+    const max = getDotViewWindow(dot.entries, columns, rows, inputRows, dot.back).maxBack;
+    dot.setBack(prev => Math.max(0, Math.min(max, prev + delta)));
+  };
   const executeInputCommand = (raw: string) => {
     const cmd = raw.trim();
     const target = parseTuiSessionCommand(cmd);
     if (target) {
-      if (dotRequestRef.current || isStreaming || sessionRef.current.isRequestActive || queueRef.current.length) {
-        if (dotMode) pushDotLine('Espera la respuesta del Dot o pulsa Esc para dejar de esperar.');
+      if (dot.isPending() || isStreaming || sessionRef.current.isRequestActive || queueRef.current.length) {
+        if (dotMode) dot.add('Espera la respuesta del Dot o pulsa Esc para dejar de esperar.');
         else addSystemMessage('Termina el turno y la cola antes de cambiar de sesión.');
         return;
       }
       if (target === 'list') {
-        const info = SWITCH_MENU;
-        if (dotMode) pushDotLine(info); else addSystemMessage(info);
+        setSessionPickerIndex(SESSION_CHOICES.findIndex(choice => choice.id === currentSessionChoice(settings, dotMode)));
         return;
       }
       if (target === 'dot') { setDotMode(true); inputUndoManagerRef.current.clear(); return; }
@@ -453,7 +465,7 @@ export const TuiApp: React.FC<TuiAppProps> = ({
       const cur = sessionRef.current.settings;
       if (target === 'chatgpt' && !isOfficialOpenAiUrl(cur.custom?.baseUrl)) {
         const msg = 'ChatGPT en GlitchCLI requiere configurar OpenAI API en /auth: API personalizada → https://api.openai.com. No usa tu sesión de chatgpt.com.';
-        if (dotMode) pushDotLine(msg); else addSystemMessage(msg);
+        if (dotMode) dot.add(msg); else addSystemMessage(msg);
         return;
       }
       if (cur.provider !== provider) {
@@ -471,24 +483,23 @@ export const TuiApp: React.FC<TuiAppProps> = ({
         if (!isAuthConfigured(next)) addSystemMessage('Conexión sin configurar. Usa /auth para autorizarla.');
         void refreshModels(next);
       }
+      if (dotMode && cur.provider === provider) void refreshModels(cur);
       setDotMode(false);
       inputUndoManagerRef.current.clear();
       return;
     }
     if (dotMode) {
       if (!cmd) return;
-      if (cmd === '/exit' || cmd === '/salir') { persistCurrentSession(messagesRef.current, sessionId, true); exit(); return; }
-      if (cmd === '/nuevo' || cmd === '/new') { if (!dotRequestRef.current) setDotLines([]); return; }
-      if (cmd.startsWith('/')) { pushDotLine('En Dot: /switch, /nuevo o /salir. Los comandos locales no se envían a Slack.'); return; }
-      if (dotRequestRef.current) { pushDotLine('Ya hay una consulta en curso.'); return; }
-      const ctrl = new AbortController();
-      dotRequestRef.current = ctrl;
-      setDotBusy(true);
-      pushDotLine('Tú: ' + cmd);
-      void askDotOnSlack(cmd, { signal: ctrl.signal, onSent: () => pushDotLine('Enviado al canal privado. Esperando al Dot…') })
-        .then(answer => { if (!ctrl.signal.aborted) pushDotLine('Dot: ' + answer); })
-        .catch(err => { if (!ctrl.signal.aborted) pushDotLine('No se completó: ' + (err instanceof Error ? err.message : String(err))); })
-        .finally(() => { if (dotRequestRef.current === ctrl) { dotRequestRef.current = null; setDotBusy(false); } });
+      const local = resolveSlashCommandAlias(cmd);
+      if (local === '/exit') { persistCurrentSession(messagesRef.current, sessionId, true); exit(); return; }
+      if (local === '/version') { dot.add('Glitch CLI v' + version); dot.setBack(0); return; }
+      if (local === '/help' || cmd === '?') {
+        dot.add('/switch cambia de sesión · /nuevo limpia esta vista (no borra Slack)\nEsc detiene la espera, no retira el mensaje · /salir cierra GlitchCLI.');
+        dot.setBack(0); return;
+      }
+      if (local === '/new') { dot.clear(); return; }
+      if (cmd.startsWith('/')) { dot.add('Comando no disponible en Dot. Usa /ayuda.', 'error'); dot.setBack(0); return; }
+      dot.send(cmd);
       return;
     }
 
@@ -524,7 +535,19 @@ export const TuiApp: React.FC<TuiAppProps> = ({
       if (ctrlCPending) { persistCurrentSession(messages); exit(); } else setCtrlCPending(true);
       return;
     }
-    if (dotMode && key.escape && dotRequestRef.current) { dotRequestRef.current.abort(); pushDotLine("Dejé de esperar; el mensaje puede seguir en Slack."); return; }
+    if (sessionPickerIndex !== null) {
+      if (key.escape) { setSessionPickerIndex(null); return; }
+      if (key.upArrow || key.downArrow) { setSessionPickerIndex(moveChoice(sessionPickerIndex, key.upArrow ? -1 : 1, SESSION_CHOICES.length)); return; }
+      if (key.return) { setSessionPickerIndex(null); executeInputCommand('/switch ' + SESSION_CHOICES[sessionPickerIndex]!.id); }
+      return;
+    }
+    if (dotMode && key.escape && dot.stop()) return;
+    if (dotMode && (key.pageUp || key.pageDown)) {
+      scrollDotBy((key.pageUp ? 1 : -1) * Math.max(1, rows - 12));
+      return;
+    }
+    if (dotMode && !inputText && input === '?' && !key.ctrl && !key.meta) { executeInputCommand('/help'); return; }
+    if (dotMode && key.return && dot.isPending() && !inputText.trimStart().startsWith('/')) return;
     const lowerInput = input.toLowerCase();
     const isRedo = (key.ctrl && lowerInput === 'y') || input === '\x19' || (key.ctrl && key.shift && lowerInput === 'z');
     const isUndo = !isRedo && ((key.ctrl && lowerInput === 'z') || input === '\x1a');
@@ -597,7 +620,6 @@ export const TuiApp: React.FC<TuiAppProps> = ({
     });
     return entries;
   }, [sessionId, messages, isStreaming, settings.model]);
-  if (daaSplashSeconds > 0) return <DaaSplashView seconds={daaSplashSeconds} />;
   const { numberedMessages, userTurnCounter, modelTurnCounter } = useMemo(() => {
     let uCount = 0; let mCount = 0;
     const list: NumberedUiMessage[] = messages.map((m) => {
@@ -627,7 +649,7 @@ export const TuiApp: React.FC<TuiAppProps> = ({
   const visibleInputBoxLines = Math.min(Math.max(1, inputText.split('\n').length), maxInputBoxLines);
   const queueLinesEstimate = queuedPrompts.length > 0 && activeDialog === 'none' ? queuedPrompts.length * 2 + 3 : 0;
   const bottomZoneEstimate = 2 + visibleInputBoxLines + 2 + queueLinesEstimate + (isStreaming ? 1 : 0);
-  const estimatedViewportHeight = Math.max(1, rows - (showHeader ? 5 : 0) - bottomZoneEstimate);
+  const estimatedViewportHeight = Math.max(1, rows - 1 - (showHeader ? 5 : 0) - bottomZoneEstimate);
   const estimatedContentHeight = useMemo(
     () =>
       numberedMessages.reduce(
@@ -636,6 +658,7 @@ export const TuiApp: React.FC<TuiAppProps> = ({
       ),
     [numberedMessages],
   );
+  if (daaSplashSeconds > 0) return <DaaSplashView seconds={daaSplashSeconds} />;
   const computedVpH = chatViewportRef.current?.yogaNode?.getComputedLayout().height ?? 0;
   const computedContH = chatContentRef.current?.yogaNode?.getComputedLayout().height ?? 0;
   const effectiveViewportHeight = computedVpH > 0 ? computedVpH : estimatedViewportHeight;
@@ -660,22 +683,19 @@ export const TuiApp: React.FC<TuiAppProps> = ({
       lastTurnDurationText={lastTurnDurationText}
     />
   );
-  if (dotMode) return (
-    <Box flexDirection="column" width={columns} height={rows} paddingX={1} overflow="hidden">
-      <Text bold color="cyan">Sesión: ChatGPT DOT (Slack privado)</Text>
-      <Text dimColor>{SWITCH_MENU}</Text>
-      <Box flexDirection="column" flexGrow={1} flexShrink={1} overflow="hidden" justifyContent="flex-end">
-        {dotLines.slice(-Math.max(2, rows - 8)).map((line, i) => <Text key={i}>{line}</Text>)}
-      </Box>
-      {dotBusy && <Text color="yellow">Esperando respuesta · Esc deja de esperar, no retira el mensaje</Text>}
-      <InputBoxView inputText={inputText} inputCursor={inputCursor} columns={columns} maxInputBoxLines={maxInputBoxLines}
-        userTurnCounter={dotLines.filter(line => line.startsWith('Tú: ')).length} editingQueueIdx={null} draggingQueueIdx={null}
-        confirmDeleteQueueIdx={null} ctrlCPending={ctrlCPending} queuedPrompts={[]} matchingSlash={[]} suggestionIdx={0} />
+  const currentProvider = currentSessionChoice(settings, dotMode);
+  if (sessionPickerIndex !== null) return (
+    <Box width={columns} height={rows} paddingX={1} overflow="hidden" flexDirection="column">
+      <ProviderStrip current={currentProvider} columns={columns} />
+      <SessionPicker index={sessionPickerIndex} current={currentProvider} rows={rows} />
     </Box>
   );
+  if (dotMode) return <DotView rows={rows} columns={columns} entries={dot.entries} phase={dot.phase} back={dot.back}
+    input={{ inputText, inputCursor, maxInputBoxLines, ctrlCPending, matchingSlash, suggestionIdx }} />;
 
   return (
     <Box flexDirection="column" width={columns} height={rows} paddingX={1} overflow="hidden">
+      <ProviderStrip current={currentProvider} columns={columns} />
       {showHeader && <Box flexDirection="column" flexShrink={0}><HeaderBanner settings={settings} version={version} /></Box>}
       <Box flexDirection="row" flexGrow={1} flexShrink={1} overflow="hidden">
         <Box ref={chatViewportRef} flexDirection="column" flexGrow={1} flexShrink={1} overflow="hidden" contentOffsetY={effectiveScrollTop}>
